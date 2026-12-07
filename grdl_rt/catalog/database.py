@@ -30,6 +30,7 @@ Modified
 # Standard library
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
     yaml_definition TEXT,
     python_dsl TEXT,
+
+    input_type TEXT,
+    output_type TEXT,
+    output_ports TEXT,
+    kwarg_inputs TEXT,
 
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -121,7 +127,18 @@ CREATE TABLE IF NOT EXISTS schema_version (
 );
 """
 
-_CURRENT_SCHEMA_VERSION = 4
+_CURRENT_SCHEMA_VERSION = 5
+
+
+def _migrate_v5(conn: sqlite3.Connection) -> None:
+    cols = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(artifacts)").fetchall()
+    }
+    for col_name in ("input_type", "output_type", "output_ports", "kwarg_inputs"):
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE artifacts ADD COLUMN {col_name} TEXT")
+
 
 # Migration functions: (target_version, callable)
 # Add new migrations here as schema evolves.
@@ -139,6 +156,7 @@ _MIGRATIONS: list[tuple] = [
         ),
     ),
     (4, lambda conn: conn.execute("ALTER TABLE artifacts ADD COLUMN param_schema TEXT")),
+    (5, _migrate_v5),
 ]
 
 
@@ -160,7 +178,8 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._lock = threading.RLock()
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -230,8 +249,9 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
              pypi_package, conda_package, conda_channel,
              processor_class, processor_version, processor_type,
              requires_global_pass, alternatives,
-             yaml_definition, python_dsl, param_schema)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+             yaml_definition, python_dsl, param_schema,
+             input_type, output_type, output_ports, kwarg_inputs)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 artifact.name,
                 artifact.version,
@@ -250,6 +270,10 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
                 artifact.yaml_definition,
                 artifact.python_dsl,
                 json.dumps(artifact.param_schema) if artifact.param_schema else None,
+                artifact.input_type,
+                artifact.output_type,
+                json.dumps(artifact.output_ports) if artifact.output_ports else None,
+                json.dumps(artifact.kwarg_inputs) if artifact.kwarg_inputs else None,
             ),
         )
         artifact_id = cursor.lastrowid
@@ -305,13 +329,14 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
         Optional[Artifact]
             The artifact, or None if not found.
         """
-        row = self._conn.execute(
-            "SELECT * FROM artifacts WHERE name = ? AND version = ?",
-            (name, version),
-        ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_artifact(row)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM artifacts WHERE name = ? AND version = ?",
+                (name, version),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_artifact(row)
 
     def list_artifacts(
         self,
@@ -328,14 +353,15 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
         -------
         List[Artifact]
         """
-        if artifact_type:
-            rows = self._conn.execute(
-                "SELECT * FROM artifacts WHERE artifact_type = ? " "ORDER BY name, version",
-                (artifact_type,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute("SELECT * FROM artifacts ORDER BY name, version").fetchall()
-        return [self._row_to_artifact(r) for r in rows]
+        with self._lock:
+            if artifact_type:
+                rows = self._conn.execute(
+                    "SELECT * FROM artifacts WHERE artifact_type = ? " "ORDER BY name, version",
+                    (artifact_type,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM artifacts ORDER BY name, version").fetchall()
+            return [self._row_to_artifact(r) for r in rows]
 
     def search(self, query: str) -> list[Artifact]:
         """Full-text search over artifact names and descriptions.
@@ -440,6 +466,19 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
         except (json.JSONDecodeError, TypeError):
             param_schema = None
 
+        # Parse output_ports / kwarg_inputs JSON (may be absent in pre-v5 databases)
+        raw_ports = row["output_ports"] if "output_ports" in row.keys() else None  # noqa: SIM118
+        try:
+            output_ports = json.loads(raw_ports) if raw_ports else None
+        except (json.JSONDecodeError, TypeError):
+            output_ports = None
+
+        raw_kw_in = row["kwarg_inputs"] if "kwarg_inputs" in row.keys() else None  # noqa: SIM118
+        try:
+            kwarg_inputs = json.loads(raw_kw_in) if raw_kw_in else None
+        except (json.JSONDecodeError, TypeError):
+            kwarg_inputs = None
+
         return Artifact(
             id=artifact_id,
             name=row["name"],
@@ -460,6 +499,10 @@ class SqliteArtifactCatalog(ArtifactCatalogBase):
             requires_global_pass=bool(row["requires_global_pass"]),
             alternatives=alternatives,
             param_schema=param_schema,
+            input_type=row["input_type"] if "input_type" in row.keys() else None,  # noqa: SIM118
+            output_type=row["output_type"] if "output_type" in row.keys() else None,  # noqa: SIM118
+            output_ports=output_ports,
+            kwarg_inputs=kwarg_inputs,
         )
 
     def get_alternatives(

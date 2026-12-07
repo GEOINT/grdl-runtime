@@ -328,6 +328,8 @@ class WorkflowExecutor:
             )
 
         current = source
+        current_metadata = kwargs.get("metadata")
+        metadata_trace: list[dict[str, Any]] = []
         step_metrics_list: list[StepMetrics] = list(prior_metrics or [])
         intermediate_files: list[str] = []
         if resume_state:
@@ -473,6 +475,11 @@ class WorkflowExecutor:
                     _in_shape = getattr(current, "shape", None)
                     _in_dtype = str(current.dtype) if hasattr(current, "dtype") else None
 
+                    # Thread current metadata into this step
+                    if current_metadata is not None:
+                        step_kwargs["metadata"] = current_metadata
+                    self._last_step_metadata = None
+
                     current = self._execute_step_resilient(
                         step,
                         current,
@@ -480,6 +487,16 @@ class WorkflowExecutor:
                         _pre_instantiated=pre_inst,
                         **step_kwargs,
                     )
+
+                    if self._last_step_metadata is not None:
+                        current_metadata = self._last_step_metadata
+                        metadata_trace.append(
+                            {
+                                "step_index": i,
+                                "step_name": step.processor_name,
+                                "metadata": current_metadata,
+                            }
+                        )
 
                     step_t_end = time.perf_counter()
                     step_wall = step_t_end - step_t0_wall
@@ -645,6 +662,7 @@ class WorkflowExecutor:
                 result=current,
                 metrics=wf_metrics,
                 lineage=lineage,
+                metadata_trace=metadata_trace,
             )
 
         except (StepRetryExhaustedError, StepTimeoutError) as exc:
@@ -1399,8 +1417,11 @@ class WorkflowExecutor:
         """
         log = logger.bind(processor_name=step.processor_name)
 
+        step_meta = kwargs.get("metadata")
         if _pre_instantiated is not None:
             processor = _pre_instantiated
+            merged_kwargs = {k: v for k, v in kwargs.items() if k != "metadata"}
+            merged_kwargs.update(step.params)
             log.debug("step_using_pre_instantiated")
         else:
             log.debug("step_resolving")
@@ -1412,7 +1433,11 @@ class WorkflowExecutor:
                 ) from e
 
             try:
-                processor = processor_cls()
+                from grdl_rt.execution.dispatch import instantiate_processor
+
+                processor, merged_kwargs = instantiate_processor(
+                    processor_cls, step.params, kwargs
+                )
             except Exception as e:
                 raise RuntimeError(
                     f"Failed to instantiate processor '{step.processor_name}': {e}"
@@ -1428,18 +1453,28 @@ class WorkflowExecutor:
             red = BandReduction(red_str) if red_str else BandReduction.FIRST_N
             source = adapt_bands(source, required_bands, expansion=exp, reduction=red)
 
-        # Merge step params with kwargs (step params take precedence)
-        merged_kwargs = {**kwargs, **step.params}
-
         try:
             # apply_transform dispatches via execute() protocol.
-            # No metadata in YAML executor path — synthetic metadata
-            # is created internally as needed.
-            result = self._gpu.apply_transform(
-                processor,
-                source,
-                **merged_kwargs,
-            )
+            merged_kwargs.pop("metadata", None)
+            if step_meta is not None:
+                raw_out = self._gpu.apply_transform(
+                    processor,
+                    source,
+                    metadata=step_meta,
+                    **merged_kwargs,
+                )
+                if isinstance(raw_out, tuple) and len(raw_out) == 2:
+                    result, updated_meta = raw_out
+                    self._last_step_metadata = updated_meta
+                else:
+                    result = raw_out
+                    self._last_step_metadata = step_meta
+            else:
+                result = self._gpu.apply_transform(
+                    processor,
+                    source,
+                    **merged_kwargs,
+                )
         except Exception as e:
             # Distinguish GRDL library errors from general Python errors
             if GrdlError is not None and isinstance(e, GrdlError):
