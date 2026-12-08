@@ -1,5 +1,5 @@
 {% set name = "grdl-runtime" %}
-{% set version = "0.2.0" %}
+{% set version = "0.3.0" %}
 
 package:
   name: {{ name|lower }}
@@ -24,7 +24,7 @@ requirements:
     - wheel
   run:
     - python >=3.11
-    - grdl >=0.8.1
+    - grdl >=0.9.0
     - grdl-sar >=0.1.0
     - grdl-eo >=0.1.0
     - pyyaml >=6.0
