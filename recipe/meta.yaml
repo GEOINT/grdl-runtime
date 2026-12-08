@@ -1,0 +1,59 @@
+{% set name = "grdl-runtime" %}
+{% set version = "0.2.0" %}
+
+package:
+  name: {{ name|lower }}
+  version: {{ version }}
+
+source:
+  path: ..
+
+build:
+  number: 0
+  noarch: python
+  script: {{ PYTHON }} -m pip install . --no-deps --no-build-isolation -vv
+  entry_points:
+    - grdl-rt = grdl_rt.cli:main
+    - grdl-rt-ui = grdl_rt.ui:main
+
+requirements:
+  host:
+    - python >=3.11
+    - pip
+    - setuptools >=68.0
+    - wheel
+  run:
+    - python >=3.11
+    - grdl >=0.8.1
+    - grdl-sar >=0.1.0
+    - grdl-eo >=0.1.0
+    - pyyaml >=6.0
+    - requests >=2.25
+    - packaging >=21.0
+    - structlog >=23.0
+    - pydantic >=2.0
+    - psutil >=5.9
+    - jsonschema >=4.18
+
+test:
+  imports:
+    - grdl_rt
+    - grdl_rt.catalog
+  requires:
+    - pip
+  commands:
+    - pip check
+    - grdl-rt --help
+
+about:
+  home: https://github.com/GEOINT/grdl-runtime
+  license: MIT
+  license_family: MIT
+  license_file: LICENSE
+  summary: GEOINT Rapid Development Library Runtime — headless execution engine for GRDL workflow orchestration
+  dev_url: https://github.com/GEOINT/grdl-runtime
+
+extra:
+  recipe-maintainers:
+    - geoint
+

@@ -153,7 +153,9 @@ class TestArtifactModels:
 
     def test_artifact_invalid_type_raises(self):
         with pytest.raises(ValueError, match="artifact_type must be"):
-            Artifact(name="x", version="1.0", artifact_type="bad_type")
+            Artifact(name="x", version="1.0", artifact_type="")
+        with pytest.raises(ValueError, match="artifact_type must be"):
+            Artifact(name="x", version="1.0", artifact_type="   ")
 
     def test_update_result_repr_update_available(self):
         from grdl_rt.catalog.models import UpdateResult

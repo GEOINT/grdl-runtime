@@ -336,57 +336,11 @@ class YamlArtifactCatalog(ArtifactCatalogBase):
     @staticmethod
     def _artifact_to_dict(artifact: Artifact, artifact_id: int) -> dict[str, Any]:
         """Convert an Artifact instance to a plain dict for YAML storage."""
-        return {
-            "id": artifact_id,
-            "name": artifact.name,
-            "version": artifact.version,
-            "artifact_type": artifact.artifact_type,
-            "description": artifact.description,
-            "author": artifact.author,
-            "license": artifact.license,
-            "pypi_package": artifact.pypi_package,
-            "conda_package": artifact.conda_package,
-            "conda_channel": artifact.conda_channel,
-            "processor_class": artifact.processor_class,
-            "processor_version": artifact.processor_version,
-            "processor_type": artifact.processor_type,
-            "yaml_definition": artifact.yaml_definition,
-            "python_dsl": artifact.python_dsl,
-            "tags": dict(artifact.tags) if artifact.tags else {},
-            "requires_global_pass": artifact.requires_global_pass,
-            "alternatives": list(artifact.alternatives),
-            "param_schema": artifact.param_schema,
-            "input_type": artifact.input_type,
-            "output_type": artifact.output_type,
-            "output_ports": artifact.output_ports,
-            "kwarg_inputs": artifact.kwarg_inputs,
-        }
+        data = artifact.to_dict()
+        data["id"] = artifact_id
+        return data
 
     @staticmethod
     def _dict_to_artifact(entry: dict[str, Any]) -> Artifact:
         """Convert a YAML dict entry to an Artifact instance."""
-        return Artifact(
-            id=entry.get("id"),
-            name=entry["name"],
-            version=entry["version"],
-            artifact_type=entry["artifact_type"],
-            description=entry.get("description") or "",
-            author=entry.get("author") or "",
-            license=entry.get("license") or "MIT",
-            pypi_package=entry.get("pypi_package"),
-            conda_package=entry.get("conda_package"),
-            conda_channel=entry.get("conda_channel"),
-            processor_class=entry.get("processor_class"),
-            processor_version=entry.get("processor_version"),
-            processor_type=entry.get("processor_type"),
-            yaml_definition=entry.get("yaml_definition"),
-            python_dsl=entry.get("python_dsl"),
-            tags=entry.get("tags") or {},
-            requires_global_pass=bool(entry.get("requires_global_pass", False)),
-            alternatives=entry.get("alternatives") or [],
-            param_schema=entry.get("param_schema"),
-            input_type=entry.get("input_type"),
-            output_type=entry.get("output_type"),
-            output_ports=entry.get("output_ports"),
-            kwarg_inputs=entry.get("kwarg_inputs"),
-        )
+        return Artifact.from_dict(entry)
