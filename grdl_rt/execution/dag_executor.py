@@ -334,7 +334,7 @@ class DAGExecutor:
 
     def execute(
         self,
-        source: np.ndarray,
+        source: np.ndarray | dict[str, Any],
         progress_callback: Callable[[float], None] | None = None,
         *,
         enable_memory_check: bool = True,
@@ -399,10 +399,14 @@ class DAGExecutor:
         if enable_memory_check:
             processing_steps = [s for s in self._workflow.steps if isinstance(s, ProcessingStep)]
             if processing_steps:
+                preflight_src = source
+                if isinstance(source, dict):
+                    arrs = [v for v in source.values() if isinstance(v, np.ndarray)]
+                    preflight_src = arrs[0] if arrs else source
                 # Estimate based on widest parallel level
                 max_width = max(len(level) for level in levels) if levels else 1
                 run_memory_preflight(
-                    source,
+                    preflight_src,
                     n_steps=max_width,
                     multiplier=cfg.memory.estimation_multiplier,
                     warn_threshold=cfg.memory.warn_threshold,
@@ -426,6 +430,9 @@ class DAGExecutor:
 
         # Results map: step_id -> output array
         results: dict[str, np.ndarray] = {}
+        step_metadata: dict[str, Any] = {}
+        step_meta_lock = threading.Lock()
+        root_metadata = kwargs.get("metadata")
         step_metrics_list: list[StepMetrics] = []
 
         # Pre-compute stable step indices from topological order so that
@@ -472,21 +479,45 @@ class DAGExecutor:
                 if _s.depends_on:
                     dep_res = {d: results[d] for d in _s.depends_on}
                     return next(iter(dep_res.values())) if len(dep_res) == 1 else dep_res
+                if isinstance(source, dict):
+                    return source[sid] if sid in source else source
                 return source
+
+            def _gather_meta(sid: str) -> Any:
+                _s = self._workflow.get_step(sid)
+                with step_meta_lock:
+                    if _s.depends_on:
+                        for d in _s.depends_on:
+                            if d in step_metadata and step_metadata[d] is not None:
+                                return step_metadata[d]
+                if isinstance(root_metadata, dict) and sid in root_metadata:
+                    return root_metadata[sid]
+                return root_metadata
 
             def _exec_step(
                 sid: str,
                 step_input: Any,
             ) -> tuple[StepMetrics, Any]:
-                return self._execute_single_step(
+                step_kw = dict(kwargs)
+                in_meta = _gather_meta(sid)
+                if in_meta is not None:
+                    step_kw["metadata"] = in_meta
+                meta_out_box: dict[str, Any] = {}
+                step_kw["_meta_out"] = meta_out_box
+                sm, out = self._execute_single_step(
                     sid,
                     step_input,
                     results,
                     step_index=step_index_map.get(sid, 0),
                     user_context=user_context,
                     log=log,
-                    **kwargs,
+                    **step_kw,
                 )
+                updated_m = meta_out_box.get("metadata")
+                if updated_m is not None:
+                    with step_meta_lock:
+                        step_metadata[sid] = updated_m
+                return sm, out
 
             step_metrics_list = run_dag_ready_dispatch(
                 all_step_ids,
@@ -542,8 +573,12 @@ class DAGExecutor:
             # Build data lineage
             lineage = None
             try:
+                lineage_src = source
+                if isinstance(source, dict):
+                    arrs = [v for v in source.values() if isinstance(v, np.ndarray)]
+                    lineage_src = arrs[0] if arrs else source
                 lineage = build_lineage(
-                    source,
+                    lineage_src,
                     final_result,
                     self._workflow.steps,
                     step_metrics_list,
@@ -574,11 +609,22 @@ class DAGExecutor:
                     log=log,
                 )
 
+            metadata_trace = [
+                {
+                    "step_index": sm.step_index,
+                    "step_name": sm.processor_name,
+                    "metadata": step_metadata[sm.step_id],
+                }
+                for sm in step_metrics_list
+                if sm.step_id and sm.step_id in step_metadata
+            ]
+
             return WorkflowResult(
                 result=final_result,
                 metrics=wf_metrics,
                 step_results=dict(results),
                 lineage=lineage,
+                metadata_trace=metadata_trace,
             )
 
         except Exception as exc:
@@ -877,20 +923,42 @@ class DAGExecutor:
         except ImportError as e:
             raise ImportError(f"Failed to resolve processor '{step.processor_name}': {e}") from e
 
+        meta_out_box = kwargs.pop("_meta_out", None)
+        step_meta = kwargs.get("metadata")
+
         try:
-            processor = processor_cls()
+            from grdl_rt.execution.dispatch import (
+                instantiate_processor,
+                unpack_fan_in_inputs,
+            )
+
+            processor, merged_kwargs = instantiate_processor(
+                processor_cls, step.params, kwargs
+            )
+            step_input, merged_kwargs = unpack_fan_in_inputs(
+                processor, step_input, merged_kwargs
+            )
         except Exception as e:
             raise RuntimeError(
                 f"Failed to instantiate processor '{step.processor_name}': {e}"
             ) from e
 
-        # Merge step params with kwargs
-        merged_kwargs = {**kwargs, **step.params}
-
         try:
-            result = self._gpu.apply_transform(
-                processor, step_input, **merged_kwargs  # type: ignore[arg-type]
-            )
+            merged_kwargs.pop("metadata", None)
+            if step_meta is not None:
+                raw_out = self._gpu.apply_transform(
+                    processor, step_input, metadata=step_meta, **merged_kwargs  # type: ignore[arg-type]
+                )
+                if isinstance(raw_out, tuple) and len(raw_out) == 2:
+                    result, updated_meta = raw_out
+                else:
+                    result, updated_meta = raw_out, step_meta
+                if isinstance(meta_out_box, dict):
+                    meta_out_box["metadata"] = updated_meta
+            else:
+                result = self._gpu.apply_transform(
+                    processor, step_input, **merged_kwargs  # type: ignore[arg-type]
+                )
         except Exception as e:
             if GrdlError is not None and isinstance(e, GrdlError):
                 log.error(

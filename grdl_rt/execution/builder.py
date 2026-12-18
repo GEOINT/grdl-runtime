@@ -2260,25 +2260,29 @@ class Workflow:
             _minimal_metadata,
             execute_processor,
             supports_gpu_transfer,
+            unpack_fan_in_inputs,
         )
 
+        unpacked_source, unpacked_kwargs = unpack_fan_in_inputs(ws.fn, source, {})
+
         step_meta = metadata
-        if step_meta is None and isinstance(source, np.ndarray):
-            step_meta = _minimal_metadata(source)
+        if step_meta is None and isinstance(unpacked_source, np.ndarray):
+            step_meta = _minimal_metadata(unpacked_source)
 
         def _do_raw_step() -> tuple[Any, Any, bool]:
             try:
-                is_gpu_source = gpu.is_gpu_array(source)
+                is_gpu_source = gpu.is_gpu_array(unpacked_source)
 
                 if gpu.cupy_available and ws.gpu_compatible and supports_gpu_transfer(ws.fn):
                     try:
                         # Re-use the GPU array if previous step already left
                         # it on device; otherwise upload from CPU.
-                        gpu_source = source if is_gpu_source else gpu.to_gpu(source)
+                        gpu_source = unpacked_source if is_gpu_source else gpu.to_gpu(unpacked_source)
                         result, out_meta = execute_processor(
                             ws.fn,
                             step_meta,  # type: ignore[arg-type]
                             gpu_source,
+                            **unpacked_kwargs,
                         )
                         return result, out_meta, True
                     except Exception as gpu_err:
@@ -2289,11 +2293,12 @@ class Workflow:
                         )
 
                 # CPU path — pull off GPU first if the previous step left it there.
-                cpu_source = gpu.to_cpu(source) if is_gpu_source else source
+                cpu_source = gpu.to_cpu(unpacked_source) if is_gpu_source else unpacked_source
                 result, out_meta = execute_processor(
                     ws.fn,
                     step_meta,  # type: ignore[arg-type]
                     cpu_source,
+                    **unpacked_kwargs,
                 )
                 return result, out_meta, False
 

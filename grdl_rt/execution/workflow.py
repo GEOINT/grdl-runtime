@@ -586,3 +586,55 @@ class WorkflowDefinition:
             state=WorkflowState(data.get("state", "draft")),
             schema_version=schema_version,
         )
+
+    def to_catalog_artifact(
+        self,
+        *,
+        author: str = "",
+        license: str = "MIT",
+    ) -> "Artifact":
+        """Export this workflow definition as a canonical ``grdl.catalog.Artifact``.
+
+        Satisfies the ``grdl.catalog.Catalogable`` protocol so workflows can
+        be registered, curated, and served alongside ``grdl`` processors
+        without ``grdl`` depending on ``grdl-runtime``.
+        """
+        import yaml
+
+        from grdl.catalog.models import Artifact
+
+        raw_tags = self.tags.to_dict() if self.tags else {}
+        tag_dict: dict[str, list[str]] = {}
+        for key, value in raw_tags.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                str_vals = [str(v) for v in value if v is not None and str(v) != ""]
+                if str_vals:
+                    tag_dict[key] = str_vals
+            else:
+                sval = str(value)
+                if sval != "":
+                    tag_dict[key] = [sval]
+
+        yaml_str = yaml.safe_dump(
+            self.to_dict(),
+            default_flow_style=False,
+            sort_keys=False,
+            allow_unicode=True,
+        )
+
+        return Artifact(
+            name=self.name,
+            version=self.version,
+            artifact_type="grdk_workflow",
+            description=self.description,
+            author=author,
+            license=license,
+            yaml_definition=yaml_str,
+            tags=tag_dict,
+            payload={
+                "schema_version": self.schema_version,
+                "state": self.state.value,
+            },
+        )

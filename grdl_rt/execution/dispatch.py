@@ -184,3 +184,114 @@ def _minimal_metadata(source: np.ndarray) -> ImageMetadata:
         dtype=str(source.dtype),
         bands=bands,
     )
+
+
+def instantiate_processor(
+    processor_cls: type,
+    params: dict[str, Any] | None = None,
+    runtime_kwargs: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Instantiate a processor class with constructor dependency injection.
+
+    Supports:
+    - Reconstructing a ``grdl.image_processing.Pipeline`` when ``steps`` is
+      present in ``params`` (recursively resolving each child step).
+    - Injecting constructor arguments (e.g., ``metadata``, ``geolocation``,
+      ``output_grid``, ``grid``, ``control_points_fixed``,
+      ``control_points_moving``, or tunable parameters) from ``params`` and
+      ``runtime_kwargs`` matching ``processor_cls.__init__``.
+    - Falling back gracefully to zero-arg instantiation for mocks or ``()``
+      initializers.
+
+    Returns
+    -------
+    tuple[Any, dict[str, Any]]
+        ``(processor_instance, remaining_call_kwargs)`` where
+        ``remaining_call_kwargs`` omits constructor-only arguments so they are
+        not forwarded to ``execute()`` / ``apply()`` unnecessarily.
+    """
+    import inspect
+
+    merged: dict[str, Any] = {}
+    if runtime_kwargs:
+        merged.update(runtime_kwargs)
+    if params:
+        merged.update(params)
+
+    # Special handling: grdl.image_processing.Pipeline reusable routine
+    if getattr(processor_cls, "__name__", "") == "Pipeline" and "steps" in merged:
+        from grdl_rt.execution.discovery import resolve_processor_class
+
+        raw_steps = merged.pop("steps") or []
+        child_instances = []
+        for entry in raw_steps:
+            if isinstance(entry, dict):
+                step_name = entry.get("processor_class") or entry.get("processor_name")
+                if not step_name:
+                    raise ValueError(f"Pipeline step dict missing processor name: {entry}")
+                step_cls = resolve_processor_class(step_name)
+                step_params = dict(entry.get("params") or {})
+                child, _ = instantiate_processor(step_cls, step_params, runtime_kwargs)
+                child_instances.append(child)
+            else:
+                child_instances.append(entry)
+        return processor_cls(child_instances), merged
+
+    try:
+        sig = inspect.signature(processor_cls.__init__)
+    except (ValueError, TypeError):
+        return processor_cls(), merged
+
+    init_kwargs: dict[str, Any] = {}
+    for pname, param in sig.parameters.items():
+        if pname == "self":
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if pname in merged:
+            init_kwargs[pname] = merged.pop(pname)
+
+    return processor_cls(**init_kwargs), merged
+
+
+def unpack_fan_in_inputs(
+    processor: Any,
+    step_input: Any,
+    call_kwargs: dict[str, Any],
+) -> tuple[Any, dict[str, Any]]:
+    """Map DAG multi-parent fan-in ``dict`` to primary source + ``__kwarg_inputs__``.
+
+    If ``step_input`` is not a ``dict`` or the processor does not declare
+    ``__kwarg_inputs__``, returns ``(step_input, call_kwargs)`` unchanged so
+    aggregators (``WorkflowOperator``) continue to receive the full ``dict``.
+    """
+    kwarg_spec = getattr(type(processor), "__kwarg_inputs__", None)
+    if not isinstance(step_input, dict) or not kwarg_spec:
+        return step_input, call_kwargs
+
+    updated_kwargs = dict(call_kwargs)
+    remaining = dict(step_input)
+
+    # 1. Exact key matches for declared kwarg_inputs (e.g. 'moving', 'pan')
+    for k in kwarg_spec:
+        if k in remaining and k not in updated_kwargs:
+            updated_kwargs[k] = remaining.pop(k)
+
+    # 2. Identify primary input
+    if "fixed" in remaining:
+        primary = remaining.pop("fixed")
+    elif "source" in remaining:
+        primary = remaining.pop("source")
+    elif remaining:
+        first_key = next(iter(remaining))
+        primary = remaining.pop(first_key)
+    else:
+        primary = None
+
+    # 3. Assign any remaining fan-in branches positionally to unpopulated kwarg_inputs
+    for k in kwarg_spec:
+        if k not in updated_kwargs and remaining:
+            next_key = next(iter(remaining))
+            updated_kwargs[k] = remaining.pop(next_key)
+
+    return primary, updated_kwargs
